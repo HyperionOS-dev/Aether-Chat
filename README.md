@@ -17,6 +17,7 @@ Part of the Aether family of software. Based on [whatsapp-web-ios](https://githu
 - Voice notes, camera, photos/files, downloads via the share sheet
 - `wa.me` links open the chat in this account
 - Stays logged in; follows light/dark mode
+- Opens on the chats you saw last time, not on WhatsApp's loading screen
 
 ## How it works
 
@@ -29,11 +30,12 @@ Part of the Aether family of software. Based on [whatsapp-web-ios](https://githu
 | WKWebView has no `Notification` API | `Bridge.js` passes notifications to iOS; `hasFocus()` follows the app state |
 | iOS suspends apps in the background | Inaudible audio keeps the page alive: a silent Web Audio graph where iOS allows it, otherwise a looping silent clip in an `<audio>` element |
 | iOS stops that audio during calls, Siri, or when another app takes the audio session | `Bridge.js` restarts it and reports its real state; the app watches audio interruptions and re-arms it, then falls back to the `<audio>` element if Web Audio cannot run |
+| WhatsApp Web shows its own loading screen for a few seconds while it boots and syncs | The chat list is kept on disk and shown first, then handed over to the live page |
 
 | File | Role |
 |---|---|
 | `WebViewController.swift` | Web view setup, navigation, keyboard, badge, lifecycle, audio interruptions, keep-alive mode, shake menu |
-| `Bridge.js` | Notification shim (avatars included), which chat is open, focus, keep-alive (Web Audio + audio element) and its heartbeat |
+| `Bridge.js` | Notification shim (avatars included), which chat is open and the last chat list for the fast start, focus, keep-alive (Web Audio + audio element) and its heartbeat |
 | `Layout.js` | Phone layout, back navigation, touch handling, login-screen scaling |
 | `NotificationManager.swift` | Local notifications with avatars, grouped per chat, and badge |
 | `DownloadManager.swift` | Saves downloads and shows the share sheet |
@@ -46,7 +48,7 @@ On by default. Turn it off in the shake menu or under the app's name in the Sett
 - Offscreen videos are paused and offscreen images decode lazily, so a long conversation stops costing frames once you scroll away from it.
 - Animated stickers are frozen to the frame that is showing: an animation in an `<img>` decodes a new frame for as long as it is on screen, which in a sticker-heavy chat is a permanent CPU and battery cost. Only media whose own header declares an animation is touched, so photos and thumbnails are left exactly as they are.
 - The nav-rail entries for Status, Channels and Communities are removed, so WhatsApp Web never loads their code or their media.
-- Launching: the web content process is started while the UI is still coming up, and the last frame of the last session covers the page while it loads, so the app opens on your chat list instead of a white screen.
+- Launching: the web content process is started while the UI is still coming up. The app opens on the chats you last saw, read from disk, and the last frame of the last session covers the page while it loads, so a launch shows content instead of a white screen.
 - The app's own scripts stopped polling. Page colors and the open chat are recomputed on a debounce when the page actually changes instead of on timers, and the carousel geometry only re-measures when the page or the width changed, not on every DOM change WhatsApp makes.
 - **Shake → Measure performance** reports frames per second, hitches, long tasks, main-thread stalls, memory and the time from launch to the chat list, so any change can be judged with numbers instead of a feeling.
 
@@ -91,6 +93,7 @@ Open `WhatsAppWeb.xcodeproj`, select your iPhone and press **Run** (⌘R).
 - Notifications rely on the app being kept alive, so they stop if you force-quit it.
 - The lock-screen player card disappears only while the Web Audio mode is running; on a device where it cannot, the app falls back to the audio element and the card is back.
 - The connection can still drop, for example when another app takes the audio session; the app re-arms it after interruptions, but a message that arrives during the gap is only picked up when the connection returns.
+- The fast start shows a snapshot of the chat list kept on disk: contact names and the last line only, written with complete file protection. It is read-only, so tapping a cached chat does nothing until the live page takes over, and it goes stale if the last sync was long ago.
 - The layout depends on WhatsApp Web's page structure. If an update breaks it, switch to the desktop layout from the shake menu.
 
 ## Disclaimer

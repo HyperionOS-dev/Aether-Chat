@@ -68,6 +68,7 @@ final class WebViewController: UIViewController {
     // shown until the real page has painted.
     private var warmUp: WKWebView?
     private let launchImage = UIImageView()
+    private let launchText = UITextView()
     /// Whether the page has accepted the Turbo setting; retried on the first "layout" message if not.
     private var turboSynced = false
     /// How many times iOS killed the web process this session (memory pressure). Zero means every reload the
@@ -137,6 +138,21 @@ final class WebViewController: UIViewController {
             bottomFill.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             bottomFill.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         ])
+        // Above the snapshot: the cached chat list, so launching shows your conversations, not a blank page.
+        launchText.backgroundColor = .systemBackground
+        launchText.isEditable = false
+        launchText.isScrollEnabled = true
+        launchText.textContainerInset = UIEdgeInsets(top: 12, left: 20, bottom: 20, right: 20)
+        launchText.isUserInteractionEnabled = false
+        launchText.isHidden = true
+        root.addSubview(launchText)
+        launchText.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            launchText.topAnchor.constraint(equalTo: root.topAnchor),
+            launchText.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            launchText.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            launchText.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        ])
         view = root
     }
 
@@ -165,7 +181,8 @@ final class WebViewController: UIViewController {
         // restarted it before. iOS tells us when the interruption is over: that is the moment to re-arm.
         nc.addObserver(self, selector: #selector(audioSessionInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil)
         nc.addObserver(self, selector: #selector(audioServicesWereReset), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
-        showLaunchSnapshot()
+        // Cached chats first: they are on disk, so they beat the loading screen to the screen.
+        showLaunchOverlay()
         prewarmWebProcess()
         reload()
     }
@@ -477,6 +494,96 @@ final class WebViewController: UIViewController {
         return Double(info.phys_footprint) / 1_048_576
     }
 
+    // MARK: - Cached chat list
+
+    /// What the chat list showed last time, kept on disk so the app opens on your conversations instead of
+    /// the loading screen. Names and the last line only, written with complete file protection.
+    private struct CachedChat: Codable {
+        let title: String
+        let snippet: String
+        let time: String
+        let unread: Int
+    }
+
+    /// Serial: two quick list changes must not interleave their writes.
+    private static let chatCacheQueue = DispatchQueue(label: "chatCache", qos: .utility)
+    private static let chatCacheURL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("AetherChat", isDirectory: true)
+        .appendingPathComponent("chats.json")
+
+    private static func loadCachedChats() -> [CachedChat] {
+        guard let url = chatCacheURL, let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([CachedChat].self, from: data)) ?? []
+    }
+
+    private func saveCachedChats(_ chats: [CachedChat]) {
+        guard !chats.isEmpty, let url = Self.chatCacheURL else { return }
+        guard let data = try? JSONEncoder().encode(chats) else { return }
+        // Off the main thread, in order: the list changes many times while the page syncs.
+        Self.chatCacheQueue.async {
+            // Chat text on disk: encrypted by the device key, and kept out of iCloud backups.
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var target = url
+            try? target.setResourceValues(values)
+        }
+    }
+
+    private static func decodeChats(_ raw: Any?) -> [CachedChat] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let title = item["title"] as? String, !title.isEmpty else { return nil }
+            return CachedChat(title: title,
+                              snippet: item["snippet"] as? String ?? "",
+                              time: item["time"] as? String ?? "",
+                              unread: item["unread"] as? Int ?? 0)
+        }
+    }
+
+    /// The cached chat list if we have one, otherwise the last session frame.
+    private func showLaunchOverlay() {
+        let cached = Self.loadCachedChats()
+        if cached.isEmpty { showLaunchSnapshot() } else { showLaunchPanel(cached) }
+    }
+
+    /// Shown over the loading page at launch: your last few chats under a Cached header.
+    private func showLaunchPanel(_ chats: [CachedChat]) {
+        guard !chats.isEmpty else { return }
+        let text = NSMutableAttributedString(string: "")
+        let header = NSMutableAttributedString(string: "Cached · connecting…\n\n")
+        header.addAttributes([.font: UIFont.preferredFont(forTextStyle: .footnote),
+                              .foregroundColor: UIColor.secondaryLabel],
+                             range: NSRange(location: 0, length: header.length))
+        text.append(header)
+        for chat in chats.prefix(10) {
+            let tail = chat.time.isEmpty ? "" : "  ·  " + chat.time
+            let name = chat.unread > 0 ? chat.title + "  (" + String(chat.unread) + ")" : chat.title
+            let heading = NSMutableAttributedString(string: name + tail + "\n")
+            heading.addAttributes([.font: UIFont.preferredFont(forTextStyle: .headline),
+                                   .foregroundColor: UIColor.label],
+                                  range: NSRange(location: 0, length: heading.length))
+            text.append(heading)
+            let preview = NSMutableAttributedString(string: (chat.snippet.isEmpty ? " " : chat.snippet) + "\n\n")
+            preview.addAttributes([.font: UIFont.preferredFont(forTextStyle: .subheadline),
+                                   .foregroundColor: UIColor.secondaryLabel],
+                                  range: NSRange(location: 0, length: preview.length))
+            text.append(preview)
+        }
+        launchText.attributedText = text
+        launchText.isHidden = false
+        // Never let the cache outlive the real client by much.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.hideLaunchPanel() }
+    }
+
+    private func hideLaunchPanel() {
+        guard !launchText.isHidden else { return }
+        launchText.isHidden = true
+        launchText.attributedText = NSAttributedString(string: "")
+    }
+
     // MARK: - Launch
 
     /// The last frame of the last session, kept in Caches (iOS may purge it, then we simply start white).
@@ -509,6 +616,7 @@ final class WebViewController: UIViewController {
     }
 
     private func hideLaunchSnapshot() {
+        hideLaunchPanel()
         guard !launchImage.isHidden else { return }
         launchImage.isHidden = true
         launchImage.image = nil // a full-screen PNG, no reason to keep the pixels
@@ -580,6 +688,8 @@ extension WebViewController: WKScriptMessageHandler {
             if let tag = body["tag"] as? String { NotificationManager.shared.close(tag: tag) }
         case "openChat":
             openChatTitle = body["title"] as? String ?? ""
+        case "chatCache":
+            saveCachedChats(Self.decodeChats(body["chats"]))
         case "keepAlive":
             keepAliveStateChanged(body)
         case "keepBeat":
@@ -654,7 +764,7 @@ extension WebViewController: WKNavigationDelegate {
         // fresh load brings it back. In the background, pageReady() restores the background state afterwards.
         webProcessReloads += 1
         if UIApplication.shared.applicationState == .background { beginBackgroundTask() }
-        showLaunchSnapshot() // cover the reload with the last frame we have instead of a white screen
+        showLaunchOverlay() // cover the reload with the last frame we have instead of a white screen
         reload()
     }
 }

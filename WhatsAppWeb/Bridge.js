@@ -116,6 +116,7 @@
     if (!document.getElementById('side')) return;
     clearInterval(loginTimer);
     loggedIn = true;
+    refreshChatCache();
     post({ type: 'loggedIn' });
   }, 2000);
 
@@ -180,6 +181,63 @@
     if (name === openChat) return;
     openChat = name;
     post({ type: 'openChat', title: name });
+  }
+
+  // ---- Chat cache for the native fast start ------------------------------------------
+  // The loading screen is Meta's JS booting; native keeps the last chat list on disk so the app opens
+  // on your conversations instead. Only what the list already shows is read, and only when it changed.
+  var cacheSig = '';
+  // WhatsApp gives the row's time a title of its own, so a row reads name, time, then last line.
+  function isTimestamp(text) {
+    return /^(\d{1,2}[:.]\d{2}|yesterday|\d{1,2}\/\d{1,2}\/\d{2,4})/i.test(text);
+  }
+  function readChatRows() {
+    var pane = document.getElementById('pane-side');
+    if (!pane) return [];
+    var rows = pane.querySelectorAll('[role="listitem"]');
+    if (!rows.length) rows = pane.querySelectorAll('[role="row"]');
+    var out = [];
+    for (var i = 0; i < rows.length && out.length < 10; i++) {
+      var row = rows[i];
+      var titled = row.querySelectorAll('span[title]');
+      if (!titled.length) continue;
+      var title = String(titled[0].getAttribute('title') || '').trim();
+      if (!title || title.length > 80) continue;
+      var snippet = '', time = '';
+      for (var j = 1; j < titled.length; j++) {
+        var value = String(titled[j].getAttribute('title') || '').trim();
+        if (!value || value === title) continue;
+        if (!time && isTimestamp(value)) time = value;
+        else if (!snippet) snippet = value;
+      }
+      // Not every preview carries a title; the text is still there, so read it before dropping the row.
+      if (!snippet) {
+        var texts = row.querySelectorAll('span[dir="auto"]');
+        for (var k = 0; k < texts.length && !snippet; k++) {
+          var text = String(texts[k].textContent || '').trim();
+          if (text && text !== title && !isTimestamp(text)) snippet = text;
+        }
+      }
+      if (!snippet && !time) continue;
+      var unread = 0;
+      var badge = row.querySelector('[aria-label*="unread" i]');
+      var label = badge ? badge.getAttribute('aria-label') : row.getAttribute('aria-label');
+      if (/unread/i.test(label || '')) {
+        var digits = String(label).match(/\d+/);
+        if (digits) unread = parseInt(digits[0], 10) || 0;
+      }
+      out.push({ title: title, snippet: snippet.slice(0, 140), time: time, unread: unread });
+    }
+    return out;
+  }
+  function refreshChatCache() {
+    var chats = readChatRows();
+    if (!chats.length) return;
+    var sig = '';
+    for (var i = 0; i < chats.length; i++) sig += chats[i].title + '|' + chats[i].snippet + '|' + chats[i].time + '|' + chats[i].unread + '~';
+    if (sig === cacheSig) return;
+    cacheSig = sig;
+    post({ type: 'chatCache', chats: chats });
   }
 
   // ---- Background keep-alive (opt-in) ----------------------------------------------
@@ -480,6 +538,7 @@
     keepAliveState: function () { return { mode: keepMode, state: keepState() }; },
     refreshEdges: refreshEdges,
     refreshOpenChat: refreshOpenChat,
+    refreshChatCache: refreshChatCache,
     measure: function (ms) {
       measure(ms || 3000, function (result) {
         result.type = 'perf';

@@ -287,6 +287,7 @@
       if (!dw) return;
       try { if (dw.refreshEdges) dw.refreshEdges(); } catch (e) {}
       try { if (dw.refreshOpenChat) dw.refreshOpenChat(); } catch (e) {}
+      try { if (dw.refreshChatCache) dw.refreshChatCache(); } catch (e) {}
     }, 400);
   }
 
