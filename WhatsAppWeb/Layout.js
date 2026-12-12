@@ -41,6 +41,8 @@
     turbo = v;
     html.classList.toggle('wam-turbo', v);
     try { localStorage.setItem(TURBO_KEY, v ? 'on' : 'off'); } catch (e) {}
+    // Turning it on has to cover what is already on screen too, not only what loads next.
+    if (v && window.__dw && window.__dw.refreshMedia) { try { window.__dw.refreshMedia(); } catch (e) {} }
   }
 
   function wantViewport() {

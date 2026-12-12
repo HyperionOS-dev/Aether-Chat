@@ -24,7 +24,7 @@
   // URLs here. Resolving is capped at 300 ms and the notification is posted either way: a missing avatar
   // is fine, a missing notification is not.
   var ICON_TIMEOUT = 300;
-  var ICON_MAX_BYTES = 512 * 1024;
+  var ICON_MAX_BYTES = 128 * 1024; // a 256 px avatar is ~15 KB; anything above is wasted message-handler work
   function iconForNative(icon, cb) {
     if (!icon || !/^blob:/i.test(icon)) {
       // Native has no document to resolve a relative path against, so resolve it here.
@@ -124,13 +124,15 @@
   // Native paints the strips above and below the web view with the page's edge colors. Element hit testing
   // and getComputedStyle both force style recalc, so this is no longer a 1 s timer: Layout.js calls
   // refreshEdges() on a debounce when something actually changed, and resize/visibility cover the rest.
+  // Walks up to <html> inclusive, and says nothing at all when none of it is opaque: native then keeps the
+  // colour it already has instead of reading a transparent value as black.
   function bgAt(x, y) {
     var el = document.elementFromPoint(x, y);
-    for (; el && el !== document.documentElement; el = el.parentElement) {
+    for (; el; el = el.parentElement) {
       var c = getComputedStyle(el).backgroundColor;
       if (c && c !== 'transparent' && !/,\s*0\)$/.test(c)) return c;
     }
-    return getComputedStyle(document.body || document.documentElement).backgroundColor;
+    return '';
   }
   var lastEdges = '';
   function refreshEdges() {
@@ -138,9 +140,14 @@
     var top = bgAt(window.innerWidth / 2, 2), bottom = bgAt(window.innerWidth / 2, window.innerHeight - 2);
     if (top + bottom !== lastEdges) { lastEdges = top + bottom; post({ type: 'edges', top: top, bottom: bottom }); }
   }
-  window.addEventListener('resize', function () { setTimeout(refreshEdges, 300); }, { passive: true });
+  var edgeTimer = 0;
+  function edgesSoon() {
+    clearTimeout(edgeTimer); // rotation and the keyboard fire a burst; one refresh is enough
+    edgeTimer = setTimeout(refreshEdges, 300);
+  }
+  window.addEventListener('resize', edgesSoon, { passive: true });
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) setTimeout(refreshEdges, 300);
+    if (!document.hidden) edgesSoon();
   }, { passive: true });
 
   // ---- Focus ------------------------------------------------------------------------
@@ -412,6 +419,7 @@
   // Offscreen videos and stickers keep decoding and animating (CPU, GPU, battery) with nobody watching, and
   // every new message adds more of them. Only elements well outside the viewport are touched, and a video
   // the page started is resumed when it scrolls back in. Off by default for old messages already on screen.
+  var turboRescan = null; // set below: lets the Turbo switch cover what is already on screen
   function turboMedia() {
     function turboOn() { return document.documentElement.classList.contains('wam-turbo'); }
     var io = null;
@@ -433,6 +441,7 @@
       }, { rootMargin: '300px 0px' });
     } catch (e) { return; }
     function consider(el) {
+      if (!turboOn()) return; // the switch is off: leave the page exactly as WhatsApp made it
       if (!el || el.nodeType !== 1 || el.__dwMedia) return;
       if (el.tagName === 'VIDEO') {
         el.__dwMedia = true;
@@ -452,7 +461,8 @@
     // completely untouched. A tainted canvas means a remote image, and that one is left alone too.
     var frozen = 0;
     function freeze(img) {
-      if (frozen++ >= 200) return;
+      if (frozen >= 200) return; // per session: a sticker tree that re-renders must not re-freeze forever
+      frozen++;
       try {
         var canvas = document.createElement('canvas');
         canvas.width = img.naturalWidth;
@@ -489,6 +499,7 @@
       for (var i = 0; i < found.length; i++) consider(found[i]);
     }
     scan(document.body);
+    turboRescan = function () { scan(document.body); };
     try {
       // Only walks what was added, so it stays cheap even while WhatsApp churns through messages.
       new MutationObserver(function (records) {
@@ -539,6 +550,7 @@
     refreshEdges: refreshEdges,
     refreshOpenChat: refreshOpenChat,
     refreshChatCache: refreshChatCache,
+    refreshMedia: function () { if (turboRescan) turboRescan(); },
     measure: function (ms) {
       measure(ms || 3000, function (result) {
         result.type = 'perf';

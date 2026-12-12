@@ -415,7 +415,14 @@ final class WebViewController: UIViewController {
     }
 
     private func setKeepAlive(_ on: Bool) {
-        guard on else { Self.keepAliveEnabled = false; return }
+        guard on else {
+            Self.keepAliveEnabled = false
+            // Stop what is already running now, instead of waiting for the next background transition.
+            webView.evaluateJavaScript("window.__dw && window.__dw.keepAlive(false)")
+            stopHeartbeatWatchdog()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            return
+        }
         let alert = UIAlertController(
             title: "Stay connected in background?",
             message: "Keeps WhatsApp connected after you leave the app so new messages still notify you. It plays inaudible audio to stay awake, which uses more battery. It mixes with other apps' audio by default (Settings ▸ Mix with other audio).",
@@ -639,7 +646,10 @@ final class WebViewController: UIViewController {
             Double($0.trimmingCharacters(in: .whitespaces))
         }
         guard parts.count >= 3 else { return nil }
-        return UIColor(red: parts[0] / 255, green: parts[1] / 255, blue: parts[2] / 255, alpha: 1)
+        // rgba(0, 0, 0, 0) means "no colour", not black: a transparent value must leave the strip as it is.
+        let alpha = parts.count >= 4 ? min(max(parts[3], 0.0), 1.0) : 1.0
+        guard alpha > 0.05 else { return nil }
+        return UIColor(red: parts[0] / 255, green: parts[1] / 255, blue: parts[2] / 255, alpha: alpha)
     }
 
     /// Only WhatsApp Web itself loads in the web view; any other page would replace the session.
@@ -662,7 +672,7 @@ final class WebViewController: UIViewController {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let phone = host == "wa.me" ? url.pathComponents.dropFirst().first
             : host == "api.whatsapp.com" && url.path == "/send" ? query.first { $0.name == "phone" }?.value : nil
-        if let phone, !phone.isEmpty, phone.allSatisfy(\.isNumber) {
+        if let phone, !phone.isEmpty, phone.allSatisfy({ $0.isASCII && $0.isNumber }) {
             var chat = URLComponents(string: "https://web.whatsapp.com/send")!
             chat.queryItems = [URLQueryItem(name: "phone", value: phone)] + query.filter { $0.name == "text" }
             webView.load(URLRequest(url: chat.url!))
@@ -759,6 +769,12 @@ extension WebViewController: WKNavigationDelegate {
         download.delegate = downloads
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // The real page is up, so the throwaway view that warmed the process can go. Until now it was only
+        // released on "loggedIn", which kept it (and its blank page) alive for a whole QR-screen session.
+        warmUp = nil
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // iOS killed the web process: that is memory pressure, not a navigation — the page is gone and only a
         // fresh load brings it back. In the background, pageReady() restores the background state afterwards.
@@ -798,8 +814,14 @@ extension WebViewController: WKUIDelegate {
         decisionHandler(origin.host.lowercased() == "web.whatsapp.com" ? .grant : .prompt)
     }
 
+    /// A dialog can only be shown when nothing else is presented — and the page stays suspended until its
+    /// completion handler runs, so presenting into a no-op froze the whole client. Answer at once instead;
+    /// for a confirm that means "no", because guessing "yes" could act on the user's behalf.
+    private var canShowJSDialog: Bool { presentedViewController == nil && view.window != nil }
+
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        guard canShowJSDialog else { completionHandler(); return }
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
         present(alert, animated: true)
@@ -807,6 +829,7 @@ extension WebViewController: WKUIDelegate {
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard canShowJSDialog else { completionHandler(false); return }
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })

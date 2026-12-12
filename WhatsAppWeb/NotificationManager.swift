@@ -22,6 +22,9 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     // main thread can look the cache up synchronously without ever waiting on the network.
     private var avatarFiles: [String: URL] = [:]
     private var avatarInFlight: Set<String> = []
+    /// Guards the two dictionaries above. Cheap enough to take on the main thread, which is the point:
+    /// `avatarQueue` only ever decodes and writes, so looking an entry up never waits for a file.
+    private let avatarLock = NSLock()
     private let avatarQueue = DispatchQueue(label: "AetherChat.avatarCache", qos: .utility)
 
     /// Avatars are attached as a 256 px square JPEG; iOS draws notification attachments much smaller.
@@ -48,16 +51,25 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         content.sound = .default
         content.userInfo = ["jsId": id]
         if let tag, !tag.isEmpty { content.threadIdentifier = tag }
+        var copy: URL?
         if let icon, !icon.isEmpty {
             let key = Self.cacheKey(for: icon)
             if let cached = cachedAvatar(for: key), let prepared = attachment(from: cached, key: key) {
-                content.attachments = [prepared]
+                content.attachments = [prepared.attachment]
+                copy = prepared.copy
             } else {
                 downloadAvatar(icon)
             }
         }
         let identifier = id.isEmpty ? UUID().uuidString : id
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { _ in
+            // iOS takes the file when the request is scheduled. The delay only covers the lag between "added"
+            // and "moved", so the avatar can never be deleted while it is still being read.
+            guard let copy else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) {
+                try? FileManager.default.removeItem(at: copy)
+            }
+        }
     }
 
     /// Closing a chat removes every delivered notification of it (each message has its own identifier now).
@@ -89,19 +101,29 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         return directory
     }()
 
+    /// Memory first, then disk. The files outlive the process, so a relaunch reuses them instead of
+    /// downloading every avatar again — and the first message of each chat keeps its photo.
     private func cachedAvatar(for key: String) -> URL? {
-        avatarQueue.sync { avatarFiles[key] }
+        avatarLock.lock()
+        let known = avatarFiles[key]
+        avatarLock.unlock()
+        if let known { return known }
+        let onDisk = Self.avatarDirectory.appendingPathComponent(key + ".jpg")
+        guard FileManager.default.fileExists(atPath: onDisk.path) else { return nil }
+        avatarLock.lock()
+        avatarFiles[key] = onDisk
+        avatarLock.unlock()
+        return onDisk
     }
 
     /// Starts a download unless the avatar is cached or already being fetched. Failures are dropped: an
     /// avatar is decoration, the notification is not.
     private func downloadAvatar(_ icon: String) {
         let key = Self.cacheKey(for: icon)
-        let pending = avatarQueue.sync { () -> Bool in
-            if avatarFiles[key] != nil || avatarInFlight.contains(key) { return true }
-            avatarInFlight.insert(key)
-            return false
-        }
+        avatarLock.lock()
+        let pending = avatarFiles[key] != nil || avatarInFlight.contains(key)
+        if !pending { avatarInFlight.insert(key) }
+        avatarLock.unlock()
         guard !pending else { return }
         if let data = Self.inlineImage(from: icon) {
             storeAvatar(data, key: key) // data: URL: nothing to fetch, just decode and scale
@@ -121,8 +143,12 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// Drops what we know about an avatar so the next message tries again: the file itself may be gone.
     private func forgetAvatar(_ key: String) {
-        avatarQueue.async { [weak self] in self?.avatarInFlight.remove(key) }
+        avatarLock.lock()
+        avatarInFlight.remove(key)
+        avatarFiles.removeValue(forKey: key)
+        avatarLock.unlock()
     }
 
     /// Scales to a square, writes the JPEG, then caches it. Runs on `avatarQueue`, so neither decoding nor
@@ -131,11 +157,17 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         let url = Self.avatarDirectory.appendingPathComponent(key + ".jpg")
         avatarQueue.async { [weak self] in
             guard let self else { return }
-            defer { self.avatarInFlight.remove(key) }
+            defer {
+                self.avatarLock.lock()
+                self.avatarInFlight.remove(key)
+                self.avatarLock.unlock()
+            }
             guard let image = UIImage(data: data),
                   let jpeg = Self.square(image, side: Self.avatarSide)?.jpegData(compressionQuality: 0.8),
                   (try? jpeg.write(to: url, options: .atomic)) != nil else { return }
+            self.avatarLock.lock()
             self.avatarFiles[key] = url
+            self.avatarLock.unlock()
         }
     }
 
@@ -154,13 +186,23 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Every notification gets its own copy of the file, because iOS moves the file a request was built from.
-    private func attachment(from cached: URL, key: String) -> UNNotificationAttachment? {
+    /// Every notification gets its own copy, because iOS takes the file a request was built from. The copy
+    /// comes back so the caller can delete it once the request is scheduled, and the cache itself is never
+    /// handed over: if the copy fails, the notification goes without an avatar instead of losing the cached
+    /// file for good (which also used to stop that avatar from ever being fetched again).
+    private func attachment(from cached: URL, key: String) -> (attachment: UNNotificationAttachment, copy: URL)? {
         let copy = FileManager.default.temporaryDirectory
             .appendingPathComponent("avatar-\(key.prefix(12))-\(UUID().uuidString).jpg")
-        let source = (try? FileManager.default.copyItem(at: cached, to: copy)) != nil ? copy : cached
-        return try? UNNotificationAttachment(identifier: key, url: source,
-                                             options: [UNNotificationAttachmentOptionsTypeHintKey: "public.jpeg"])
+        guard (try? FileManager.default.copyItem(at: cached, to: copy)) != nil else {
+            forgetAvatar(key) // a stale entry: the next message from this chat should try again
+            return nil
+        }
+        guard let made = try? UNNotificationAttachment(identifier: key, url: copy,
+                                                       options: [UNNotificationAttachmentOptionsTypeHintKey: "public.jpeg"]) else {
+            try? FileManager.default.removeItem(at: copy)
+            return nil
+        }
+        return (made, copy)
     }
 
     /// `data:` URLs are decoded locally; Bridge.js inlines WhatsApp's blob: icons into this form.

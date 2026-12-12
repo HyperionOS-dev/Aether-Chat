@@ -21,7 +21,10 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         // A fresh folder per download keeps the suggested name and avoids collisions.
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent(suggestedFilename.isEmpty ? "download" : suggestedFilename)
+        // The name comes from the server: keep only its last component so it cannot climb out of the folder.
+        var name = (suggestedFilename as NSString).lastPathComponent
+        if name.isEmpty || name == "." || name == ".." { name = "download" }
+        let url = folder.appendingPathComponent(name)
         destinations[ObjectIdentifier(download)] = url
         completionHandler(url)
     }
@@ -47,7 +50,8 @@ final class DownloadManager: NSObject, WKDownloadDelegate {
         }
         let alert = UIAlertController(title: "Download failed", message: error.localizedDescription, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
-        presenter?.present(alert, animated: true)
+        // The share sheet of an earlier download may still be up; presenting from there fails silently.
+        (presenter?.presentedViewController ?? presenter)?.present(alert, animated: true)
     }
 
     // MARK: - Cleanup
